@@ -26,7 +26,7 @@ type Ctx = Awaited<ReturnType<typeof clinicContext>>;
 type Service = Ctx["services"][number];
 type Doctor = Ctx["doctors"][number];
 
-export type AssistantResult = { reply: string; quickReplies: string[] };
+export type AssistantResult = { reply: string; quickReplies: string[]; mode?: "scripted" | "llm" | "fallback" };
 
 // ---------- text normalisation (Egyptian dialect + Franco-Arabic) ----------
 const FRANCO: Record<string, string> = {
@@ -79,8 +79,9 @@ function findService(c: Ctx, t: string): Service | undefined {
       const s = c.services.find((x: Service) => norm(x.name).includes(key));
       if (s) return s;
     }
+  const GENERIC = new Set(["اسنان", "الاسنان", "طب", "تجميل", "علاج", "جلسه", "خدمه"]);
   return c.services.find((s: Service) =>
-    norm(s.name).split(" ").some((w) => w.length >= 3 && t.includes(w)));
+    norm(s.name).split(" ").some((w) => w.length >= 3 && !GENERIC.has(w) && t.includes(w)));
 }
 function findDoctor(c: Ctx, t: string): Doctor | undefined {
   return c.doctors.find((d: Doctor) => {
@@ -328,15 +329,21 @@ async function engine(c: Ctx, st: State, raw: string, source: string): Promise<A
     return { reply: "تمام، نغيّره. ألغي القديم الأول وبعدين نحجز معاد جديد. رقم موبايلك اللي حجزت بيه إيه؟", quickReplies: [] };
   }
 
-  // --- medical: never advise, always route to a visit ---
-  const medical = has(t, "وجع", "بيوجع", "ورم", "تورم", "نزيف", "بينزف", "مسكن", "مضاد حيوي", "حساسيه", "خراج", "اتكسر", "سخونيه", "صديد") || /(^|\s)(الم|دواء|دوا|كسر)(\s|$)/.test(t);
-  const wantsBook = has(t, "احجز", "حجز", "موعد", "معاد", "اجي", "زياره");
+  // --- anxiety / general advice / symptoms: off-script -> LLM ---
+  // These must NOT be swallowed by keyword branches (e.g. "قلقان من دكتور
+  // الاسنان، تنصحني بايه قبل ما اجي؟" is not a booking for زراعة).
+  const emotional = has(t, "قلقان", "قلق", "خايف", "خوف", "متوتر", "توتر", "بنام", "النوم", "ارق", "مرعوب", "رهبه", "فوبيا", "مكسوف", "محرج", "مش مرتاح");
+  const advice = has(t, "تنصحني", "نصيحه", "اعمل ايه", "رايك", "اتعامل ازاي", "ازاي اتعامل", "ازاي استعد", "استعد ازاي", "طبيعي ان", "هل طبيعي", "احافظ علي", "روتين", "فرشاه", "معجون", "مضمضه", "خيط الاسنان");
+  if ((emotional || advice) && !has(t, "احجز", "الغي")) return null;
+
+  // --- medical: never advise in script; LLM/fallback routes to a visit ---
+  const medical = has(t, "وجع", "بيوجع", "ورم", "تورم", "نزيف", "بينزف", "مسكن", "مضاد حيوي", "حساسيه", "حساسه", "خراج", "اتكسر", "سخونيه", "صديد", "طقطقه", "ريحه وحشه", "نبض في") || /(^|\s)(الم|دواء|دوا|كسر)(\s|$)/.test(t);
+  const wantsBook = has(t, "احجز", "حجز", "موعد", "معاد") ||
+    (has(t, "اجي", "زياره") && (!!date || !!time || has(t, "عايز", "عاوز", "احب", "ممكن اجي")));
   if (medical && !wantsBook) {
+    // Keep the كشف offer armed so "أيوه احجز" works after the LLM reply.
     st.offerBook = true; st.lastServiceId = c.services.find((s: Service) => norm(s.name).includes("كشف"))?.id;
-    return {
-      reply: `ألف سلامة عليك. أنا مقدرش أشخّص أو أوصف علاج من الشات، ده لازم الدكتور يشوفك بنفسه. لو الوجع شديد أو فيه ورم، كلمنا على ${clinic.phoneDisplay} وهنحاول نلاقي لك أقرب معاد طوارئ النهاردة. تحب أحجز لك كشف؟`,
-      quickReplies: ["أيوه احجز كشف", "العنوان فين؟"],
-    };
+    return null;
   }
 
   // --- inside booking flow: treat message as the answer ---
@@ -449,7 +456,7 @@ async function engine(c: Ctx, st: State, raw: string, source: string): Promise<A
   // --- location ---
   if (has(t, "مترو")) return { reply: "أقرب محطة مترو هي الاستاد، والعيادة في 14 شارع مصطفى النحاس بمدينة نصر، الدور الثالث. تحب أحجز لك؟", quickReplies: ["عايز أحجز", "مواعيدكم إيه؟"] };
   if (has(t, "جراج", "اركن", "ركنه", "باركينج")) return { reply: "أيوه، فيه جراج مدفوع تحت المبنى على طول. العيادة في الدور الثالث، 14 شارع مصطفى النحاس، مدينة نصر.", quickReplies: ["عايز أحجز", "مواعيدكم إيه؟"] };
-  if (has(t, "عنوان", "مكانكم", "فين", "اوصل", "لوكيشن", "مكان العياده")) {
+  if (has(t, "عنوان", "مكانكم", "فينكم", "اوصل", "لوكيشن", "مكان العياده") || /(^|\s)فين(\s|$)/.test(t)) {
     const k = knowledge(c, "العنوان");
     return { reply: `${k?.content || clinic.address} تحب أحجز لك معاد؟`, quickReplies: ["عايز أحجز", "مواعيدكم إيه؟"] };
   }
@@ -474,7 +481,7 @@ async function engine(c: Ctx, st: State, raw: string, source: string): Promise<A
   if (doctor) {
     return { reply: `${doctor.name} — ${doctor.title}، تخصص ${doctor.specialty}. ${doctor.bio} تحب أحجز لك مع ${doctor.name.split(" ")[1] || doctor.name}؟`, quickReplies: ["عايز أحجز", "الأسعار"] };
   }
-  if (has(t, "دكتور", "دكتوره", "اطباء", "الدكاتره") || /(^|\s)مين\s+(الدكتور|الدكتوره|عندكم|بيشتغل)/.test(t)) {
+  if (has(t, "اطباء", "الدكاتره", "اسم الدكتور", "دكتور مين", "مين بيشتغل") || /(^|\s)مين\s+(الدكتور|الدكتوره|عندكم)/.test(t)) {
     if (service) {
       const d = defaultDoctor(c, service);
       st.lastServiceId = service.id;
@@ -491,7 +498,7 @@ async function engine(c: Ctx, st: State, raw: string, source: string): Promise<A
     return { reply: `أنا مساعد ${clinic.name} ${clinic.tagline}. أقدر أقولك الأسعار والمواعيد وأحجز لك معاد على طول. محتاج إيه؟`, quickReplies: QUICK.main };
   if (has(t, "ازيك", "عامل ايه", "اخبارك"))
     return { reply: "تمام الحمد لله، إزيك إنت؟ أقدر أساعدك في حجز أو سعر خدمة أو مواعيدنا. تحب إيه؟", quickReplies: QUICK.main };
-  if (has(t, "السلام عليكم", "سلام", "مرحبا", "اهلا", "هاي", "صباح الخير", "مساء الخير", "هلا")) {
+  if (has(t, "السلام عليكم", "مرحبا", "اهلا", "هاي", "صباح الخير", "مساء الخير", "هلا") || /(^|\s)سلام(\s|$)/.test(t)) {
     const first = !st.greeted; st.greeted = true;
     return { reply: `${first ? "وعليكم السلام، " : ""}أهلًا بيك في ${clinic.name}. أقدر أساعدك في الأسعار والمواعيد والحجز. تحب إيه؟`, quickReplies: QUICK.main };
   }
@@ -508,12 +515,11 @@ async function engine(c: Ctx, st: State, raw: string, source: string): Promise<A
     if (nm) st.name = nm;
     return advanceBooking(c, st, source);
   }
-  if (service) {
+  if (service && t.split(" ").length <= 5) {
     st.lastServiceId = service.id; st.offerBook = true;
     return { reply: `${service.name} بـ${egp(service.priceEgp)} وبياخد حوالي ${service.durationMin} دقيقة. تحب أحجز لك معاد؟`, quickReplies: ["أيوه احجز", "مواعيدكم إيه؟"] };
   }
-  if (has(t, "مطعم", "اكل", "فيلم", "كوره", "طقس", "جو عامل"))
-    return { reply: "دي بره تخصصي، أنا بتاع العيادة بس 😄 أقدر أساعدك في الأسعار والمواعيد والحجز. تحب إيه؟", quickReplies: QUICK.main };
+  // anything else (general, off-topic, long sentences) -> LLM / fallback
 
   return null; // off-script → LLM if configured, else warm fallback
 }
@@ -573,7 +579,7 @@ ${contextText(c)}`,
       }),
     });
     clearTimeout(timer);
-    if (!res.ok) return null;
+    if (!res.ok) { console.error(`[ai] LLM HTTP ${res.status} model=${p.model}`); return null; }
     const data = await res.json();
     const reply = data.choices?.[0]?.message?.content?.trim();
     if (!reply) return null;
@@ -581,12 +587,18 @@ ${contextText(c)}`,
     const realPrices = new Set(c.services.map((s: Service) => s.priceEgp));
     const quoted = [...reply.replace(/[٠-٩]/g, (d: string) => String("٠١٢٣٤٥٦٧٨٩".indexOf(d)))
       .matchAll(/([\d,]{2,})\s*جنيه/g)].map((m) => Number(m[1].replace(/,/g, "")));
-    if (quoted.some((q) => !realPrices.has(q))) return null;
+    if (quoted.some((q) => !realPrices.has(q))) { console.error("[ai] LLM reply discarded: invented price"); return null; }
     return reply;
-  } catch { return null; }
+  } catch (e) { console.error(`[ai] LLM error: ${(e as Error)?.name || "unknown"}`); return null; }
 }
 
-function warmFallback(st: State): AssistantResult {
+function warmFallback(st: State, raw = ""): AssistantResult {
+  const t = norm(raw);
+  if (has(t, "وجع", "بيوجع", "ورم", "نزيف", "حساسيه", "حساسه", "خراج", "قلقان", "قلق", "خايف", "متوتر", "بنام", "النوم"))
+    return {
+      reply: `ألف سلامة عليك، وحقك تقلق. أنا مقدرش أشخّص أو أوصف علاج من الشات، ده لازم الدكتور يشوفك بنفسه. لو الوجع شديد أو فيه ورم، كلمنا على ${clinic.phoneDisplay} وهنحاول نلاقي لك أقرب معاد النهاردة. تحب أحجز لك كشف؟`,
+      quickReplies: ["أيوه احجز كشف", "العنوان فين؟"],
+    };
   return {
     reply: `معلش، دي مش عندي معلومة مؤكدة عنها فمش عايز أفتي عليك. أقدر أساعدك في الأسعار والمواعيد والحجز، أو كلم فريق العيادة على ${clinic.phoneDisplay} وهيردوا عليك. تحب أحجز لك ولا تعرف سعر خدمة؟`,
     quickReplies: QUICK.main,
@@ -597,9 +609,10 @@ export async function assistantReply(text: string, source = "web", sessionId = "
   const c = await clinicContext();
   const st = await loadState(sessionId);
   let result = await engine(c, st, text, source);
+  if (result) result.mode = "scripted";
   if (!result) {
     const llm = await llmReply(c, sessionId, text);
-    result = llm ? { reply: llm, quickReplies: QUICK.main } : warmFallback(st);
+    result = llm ? { reply: llm, quickReplies: QUICK.main, mode: "llm" } : { ...warmFallback(st, text), mode: "fallback" };
   }
   await saveState(sessionId, st);
   return result;
