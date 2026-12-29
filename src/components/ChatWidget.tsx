@@ -2,15 +2,16 @@
 import { useEffect, useRef, useState } from "react";
 
 type Msg = { role: "user" | "assistant"; content: string };
-const quick = ["بكام التبييض؟", "مواعيدكم إيه؟", "عايز أحجز", "العنوان فين؟"];
+const initialQuick = ["عايز أحجز", "الأسعار", "مواعيدكم إيه؟", "العنوان فين؟"];
 
 export default function ChatWidget() {
   const [open, setOpen] = useState(false);
   const [msgs, setMsgs] = useState<Msg[]>([
-    { role: "assistant", content: "أهلًا بك في عيادة نور. اسألني عن الأسعار أو المواعيد، أو اكتب «عايز أحجز» وسأساعدك." },
+    { role: "assistant", content: "أهلًا بيك في عيادة نور 👋 أقدر أقولك الأسعار والمواعيد وأحجز لك معاد على طول. تحب إيه؟" },
   ]);
   const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
+  const [quick, setQuick] = useState<string[]>(initialQuick);
   const sid = useRef(Math.random().toString(36).slice(2));
   const boxRef = useRef<HTMLDivElement>(null);
   useEffect(() => { boxRef.current?.scrollTo({ top: 1e9 }); }, [msgs, open]);
@@ -26,9 +27,10 @@ export default function ChatWidget() {
         body: JSON.stringify({ message: t, sessionId: sid.current }),
       });
       const d = await r.json();
-      setMsgs((m) => [...m, { role: "assistant", content: d.reply || "حدث خطأ، جرّب مرة أخرى." }]);
+      setMsgs((m) => [...m, { role: "assistant", content: d.reply || "معلش حصلت مشكلة، جرّب تاني." }]);
+      if (Array.isArray(d.quickReplies)) setQuick(d.quickReplies);
     } catch {
-      setMsgs((m) => [...m, { role: "assistant", content: "تعذر الاتصال، اتصل بنا هاتفيًا من فضلك." }]);
+      setMsgs((m) => [...m, { role: "assistant", content: "معلش، الاتصال وقع. جرّب تاني أو كلمنا على 0100 123 4567." }]);
     } finally { setBusy(false); }
   }
 
@@ -42,7 +44,7 @@ export default function ChatWidget() {
         <div className="fixed bottom-20 left-5 z-50 flex h-[520px] w-[min(380px,calc(100vw-40px))] flex-col overflow-hidden rounded-2xl border border-neutral-200 bg-white shadow-2xl">
           <div className="bg-[#0e5a4d] px-5 py-4 text-white">
             <p className="font-bold">مساعد عيادة نور</p>
-            <p className="text-sm opacity-80">يرد من بيانات العيادة ويحجز لك مباشرة</p>
+            <p className="text-sm opacity-80">بيرد على طول وبيحجز لك من هنا</p>
           </div>
           <div ref={boxRef} className="flex-1 space-y-3 overflow-y-auto bg-[#f6f1e7] p-4">
             {msgs.map((m, i) => (
@@ -52,7 +54,7 @@ export default function ChatWidget() {
                 </span>
               </div>
             ))}
-            {busy && <p className="text-sm text-neutral-500">يكتب الآن…</p>}
+            {busy && <p className="text-sm text-neutral-500">بيكتب…</p>}
           </div>
           <div className="flex flex-wrap gap-2 border-t p-3">
             {quick.map((q) => (

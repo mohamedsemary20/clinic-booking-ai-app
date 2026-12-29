@@ -11,6 +11,7 @@ const ins = (table, data) => {
 };
 const prisma = {
   chatMessage: { deleteMany: async () => db.exec("DELETE FROM ChatMessage") },
+  chatSession: { deleteMany: async () => db.exec("DELETE FROM ChatSession") },
   booking: { deleteMany: async () => db.exec("DELETE FROM Booking") },
   knowledgeEntry: { deleteMany: async () => db.exec("DELETE FROM KnowledgeEntry"), create: async ({data}) => ins("KnowledgeEntry", data) },
   workingHour: { deleteMany: async () => db.exec("DELETE FROM WorkingHour"), create: async ({data}) => ins("WorkingHour", data) },
@@ -26,6 +27,7 @@ const hash = (pw) => {
 
 async function main() {
   await prisma.chatMessage.deleteMany();
+  await prisma.chatSession.deleteMany();
   await prisma.booking.deleteMany();
   await prisma.knowledgeEntry.deleteMany();
   await prisma.workingHour.deleteMany();

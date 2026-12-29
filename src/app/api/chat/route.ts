@@ -6,12 +6,12 @@ export async function POST(req: NextRequest) {
   const { message, sessionId } = await req.json().catch(() => ({}));
   if (!message?.trim()) return NextResponse.json({ error: "message required" }, { status: 400 });
   const sid = sessionId || "anon";
-  const reply = await assistantReply(message.trim(), "web");
+  const { reply, quickReplies } = await assistantReply(message.trim(), "web", sid);
   await prisma.chatMessage.createMany({
     data: [
       { sessionId: sid, role: "user", content: message.trim(), channel: "web" },
       { sessionId: sid, role: "assistant", content: reply, channel: "web" },
     ],
   });
-  return NextResponse.json({ reply });
+  return NextResponse.json({ reply, quickReplies });
 }

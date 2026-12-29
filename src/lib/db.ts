@@ -102,5 +102,6 @@ export const prisma = {
   booking: model("Booking", { service: ["Service", "serviceId"], doctor: ["Doctor", "doctorId"] }),
   knowledgeEntry: model("KnowledgeEntry"),
   chatMessage: model("ChatMessage"),
+  chatSession: model("ChatSession"),
   async $disconnect() { db.close(); },
 };

@@ -83,3 +83,12 @@ model ChatMessage {
   channel   String   @default("web") // web | whatsapp
   createdAt DateTime @default(now())
 }
+
+// Conversation state for the assistant (booking flow step, chosen
+// service/day/time, last topic) so multi-turn chat works across
+// serverless instances.
+model ChatSession {
+  sessionId String   @id
+  state     String   @default("{}") // JSON
+  updatedAt DateTime @updatedAt
+}

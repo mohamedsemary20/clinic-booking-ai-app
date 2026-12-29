@@ -1,12 +1,17 @@
 import { prisma } from "./db";
-import { clinic, dayNames, fmtEgp } from "./clinic";
-import { availableSlots, nextDays } from "./slots";
+import { clinic, dayNames } from "./clinic";
+import { availableSlots, cairoNow, addDays, dayOfWeekOf } from "./slots";
 
-// The assistant answers ONLY from clinic DB + knowledge base.
-// With an API key it uses an OpenAI-compatible provider (Groq / Gemini /
-// OpenRouter / OpenAI) grounded on the same context; without a key it
-// uses a deterministic grounded fallback. It never invents prices and
-// never gives medical advice.
+// Clinic assistant. Two layers, both grounded ONLY in clinic DB + KB:
+// 1) A deterministic Egyptian-Arabic conversation engine with session
+//    memory (booking flow step-by-step, prices, hours, doctors, payment,
+//    cancel/change). This is what runs with NO API key — it must feel
+//    like a good receptionist, not a keyword bot.
+// 2) An optional LLM (Gemini first, then Groq/OpenRouter/OpenAI, all
+//    OpenAI-compatible) for off-script questions, given the same clinic
+//    facts + conversation history. Prices/bookings never depend on it,
+//    and any reply inventing a price is discarded for the fallback.
+// It never invents clinic facts and never gives medical advice.
 
 export async function clinicContext() {
   const [services, doctors, hours, knowledge] = await Promise.all([
@@ -17,99 +22,515 @@ export async function clinicContext() {
   ]);
   return { services, doctors, hours, knowledge };
 }
-
 type Ctx = Awaited<ReturnType<typeof clinicContext>>;
+type Service = Ctx["services"][number];
+type Doctor = Ctx["doctors"][number];
 
+export type AssistantResult = { reply: string; quickReplies: string[] };
+
+// ---------- text normalisation (Egyptian dialect + Franco-Arabic) ----------
+const FRANCO: Record<string, string> = {
+  bekam: "بكام", bkam: "بكام", kam: "كام", tabyeed: "تبييض", tabyid: "تبييض",
+  tanzif: "تنظيف", tandeef: "تنظيف", tandif: "تنظيف", hagz: "حجز", ahgez: "احجز",
+  a7gez: "احجز", mawa3id: "مواعيد", maw3id: "موعد", enwan: "عنوان", "3enwan": "عنوان",
+  kashf: "كشف", hashw: "حشو", zara3a: "زراعه", taqwim: "تقويم", veneer: "فينير",
+  asnan: "اسنان", bokra: "بكره", bokrah: "بكره", elnaharda: "النهارده",
+  shokran: "شكرا", salam: "سلام", ezayak: "ازيك", "3ayez": "عايز", ayez: "عايز",
+  doctor: "دكتور", doctora: "دكتوره", se3r: "سعر", as3ar: "اسعار",
+};
+export function norm(s: string) {
+  let t = s
+    .replace(/[٠-٩]/g, (d) => String("٠١٢٣٤٥٦٧٨٩".indexOf(d)))
+    .replace(/[\u064B-\u0652\u0640]/g, "")
+    .replace(/[إأآ]/g, "ا").replace(/ة/g, "ه").replace(/ى/g, "ي")
+    .replace(/ؤ/g, "و").replace(/ئ/g, "ي")
+    .toLowerCase();
+  t = t.split(/\s+/).map((w) => FRANCO[w.replace(/[؟?!.,]/g, "")] || w).join(" ");
+  return t.replace(/[؟?!.,،؛:()"«»]/g, " ").replace(/\s+/g, " ").trim();
+}
+const has = (t: string, ...words: string[]) => words.some((w) => t.includes(w));
+
+const egp = (n: number) => `${n.toLocaleString("en-US")} جنيه`;
+function fmtTime(t: string) {
+  const h = Number(t.split(":")[0]);
+  if (h === 12) return "12 الضهر";
+  if (h < 12) return `${h} الصبح`;
+  return `${h - 12} ${h - 12 <= 4 ? "العصر" : "بالليل"}`;
+}
+const fmtDate = (date: string) => {
+  const [, m, d] = date.split("-");
+  return `${dayNames[dayOfWeekOf(date)]} ${Number(d)}/${Number(m)}`;
+};
+
+// ---------- entity extraction ----------
+const SERVICE_SYNONYMS: [RegExp, string][] = [
+  [/كشف|استشار|فحص/, "كشف"],
+  [/تنظيف|تنضيف|تلميع|جير/, "تنظيف"],
+  [/تبييض|تبيض/, "تبييض"],
+  [/حشو/, "حشو"],
+  [/عصب|جذور/, "جذور"],
+  [/زراع|زرع/, "زراع"],
+  [/تقويم/, "تقويم"],
+  [/فينير|قشر|لومينير/, "فينير"],
+];
+function findService(c: Ctx, t: string): Service | undefined {
+  for (const [re, key] of SERVICE_SYNONYMS)
+    if (re.test(t)) {
+      const s = c.services.find((x: Service) => norm(x.name).includes(key));
+      if (s) return s;
+    }
+  return c.services.find((s: Service) =>
+    norm(s.name).split(" ").some((w) => w.length >= 3 && t.includes(w)));
+}
+function findDoctor(c: Ctx, t: string): Doctor | undefined {
+  return c.doctors.find((d: Doctor) => {
+    const first = norm(d.name).replace(/^د\s*/, "").split(" ")[0];
+    return first.length >= 3 && t.includes(first);
+  });
+}
+// Sensible default doctor per service specialty; user can override by name.
+function defaultDoctor(c: Ctx, service?: Service): Doctor {
+  const bySpec = (kw: string) => c.doctors.find((d: Doctor) => norm(d.specialty + d.title).includes(kw));
+  if (service) {
+    const n = norm(service.name);
+    if (n.includes("تقويم")) return bySpec("تقويم") || c.doctors[0];
+    if (n.includes("جذور") || n.includes("حشو")) return bySpec("جذور") || c.doctors[0];
+    if (n.includes("زراع") || n.includes("فينير") || n.includes("تبييض")) return bySpec("تجميل") || c.doctors[0];
+  }
+  return c.doctors[0];
+}
+function findPhone(raw: string): string | undefined {
+  const digits = norm(raw).replace(/[\s-]/g, "");
+  const m = digits.match(/(?:\+?20)?(01[0125]\d{8})/);
+  return m?.[1];
+}
+const DAY_WORDS: [RegExp, number][] = [
+  [/الاحد|يوم حد\b/, 0], [/الاتنين|الاثنين/, 1], [/التلات|الثلاثاء/, 2],
+  [/الاربع|الاربعاء/, 3], [/الخميس/, 4], [/الجمعه/, 5], [/السبت/, 6],
+];
+function findDate(t: string): string | undefined {
+  const today = cairoNow().date;
+  if (has(t, "بعد بكره", "بعد بكرا")) return addDays(today, 2);
+  if (has(t, "بكره", "بكرا", "غدا")) return addDays(today, 1);
+  if (has(t, "النهارده", "انهارده", "اليوم", "دلوقتي")) return today;
+  const dm = t.match(/\b(\d{1,2})[/-](\d{1,2})\b/);
+  if (dm) {
+    const y = Number(today.slice(0, 4));
+    let cand = `${y}-${dm[2].padStart(2, "0")}-${dm[1].padStart(2, "0")}`;
+    if (cand < today) cand = `${y + 1}-${cand.slice(5)}`;
+    return cand;
+  }
+  for (const [re, dow] of DAY_WORDS)
+    if (re.test(t)) {
+      let add = (dow - dayOfWeekOf(today) + 7) % 7;
+      if (add === 0) add = 7; // "يوم السبت" said on Saturday = next Saturday
+      return addDays(today, add);
+    }
+  return undefined;
+}
+const NUM_WORDS: Record<string, number> = {
+  واحده: 1, اتنين: 2, تلاته: 3, اربعه: 4, خمسه: 5, سته: 6, سبعه: 7,
+  تمانيه: 8, تسعه: 9, عشره: 10, حداشر: 11, اتناشر: 12,
+};
+function findTime(t: string): string | undefined {
+  let h: number | undefined;
+  const m = t.match(/(?:الساعه\s*)?(\d{1,2})(?::(\d{2}))?\s*(الصبح|صباحا|الضهر|العصر|المغرب|بالليل|مساء)?/);
+  const word = Object.entries(NUM_WORDS).find(([w]) => new RegExp(`الساعه\\s*${w}|\\b${w}\\b`).test(t) && has(t, "الساعه"));
+  if (word) h = word[1];
+  else if (m && (t.includes("الساعه") || m[2] || m[3])) h = Number(m[1]);
+  if (h === undefined) return undefined;
+  if (has(t, "الصبح", "صباحا")) { /* keep */ }
+  else if (h < 10) h += 12; // clinic hours: "الساعة 5" = 17:00
+  if (h < 0 || h > 23) return undefined;
+  return `${String(h).padStart(2, "0")}:00`;
+}
+function findName(raw: string, t: string): string | undefined {
+  const m = raw.match(/(?:اسمي|انا|أنا)\s+([\u0600-\u06FF]+(?:\s+[\u0600-\u06FF]+){0,2})/);
+  if (m && !has(norm(m[1]), "عايز", "محتاج", "تمام", "كويس"))
+    return m[1].trim().replace(/\s+(رقمي|رقم|موبايلي|تليفوني).*$/, "");
+  return undefined;
+}
+
+// ---------- session state ----------
+type State = {
+  step?: "service" | "day" | "time" | "name" | "phone" | "confirm" | "cancel_phone" | "cancel_confirm";
+  serviceId?: number; doctorId?: number; date?: string; time?: string;
+  name?: string; phone?: string; lastServiceId?: number;
+  offerBook?: boolean; cancelBookingId?: number; greeted?: boolean;
+};
+async function loadState(sid: string): Promise<State> {
+  try {
+    const row = await prisma.chatSession.findUnique({ where: { sessionId: sid } });
+    return row ? JSON.parse(row.state || "{}") : {};
+  } catch { return {}; }
+}
+async function saveState(sid: string, st: State) {
+  try {
+    const existing = await prisma.chatSession.findUnique({ where: { sessionId: sid } });
+    if (existing) await prisma.chatSession.update({ where: { sessionId: sid }, data: { state: JSON.stringify(st) } });
+    else await prisma.chatSession.create({ data: { sessionId: sid, state: JSON.stringify(st) } });
+  } catch { /* state is best-effort; chat still works stateless */ }
+}
+
+// ---------- booking flow ----------
+const QUICK = {
+  main: ["عايز أحجز", "الأسعار", "مواعيدكم إيه؟", "العنوان فين؟"],
+  services: ["كشف", "تنظيف", "تبييض", "حشو"],
+  days: ["النهارده", "بكره", "السبت", "الأحد"],
+  yesNo: ["أيوه أكّد الحجز", "لأ غيّر الموعد"],
+};
+function askNext(c: Ctx, st: State): AssistantResult {
+  if (!st.serviceId) {
+    st.step = "service";
+    return { reply: "تمام، نحجز. إيه الخدمة اللي محتاجها؟ عندنا كشف، تنظيف وتلميع، تبييض، حشو، علاج عصب، زراعة، تقويم شفاف وفينير.", quickReplies: QUICK.services };
+  }
+  if (!st.date) {
+    st.step = "day";
+    const s = c.services.find((x: Service) => x.id === st.serviceId);
+    return { reply: `تمام، ${s?.name}. تحب تيجي إمتى؟ النهارده ولا بكره ولا يوم معين؟ (الجمعة إجازة)`, quickReplies: QUICK.days };
+  }
+  if (!st.time) { st.step = "time"; return { reply: "", quickReplies: [] }; } // filled by caller with slots
+  if (!st.name) {
+    st.step = "name";
+    return { reply: "تمام. الاسم إيه عشان أسجل الحجز؟", quickReplies: [] };
+  }
+  if (!st.phone) {
+    st.step = "phone";
+    return { reply: `أهلًا يا ${st.name.split(" ")[0]}. ورقم موبايلك إيه عشان نأكد معاك؟`, quickReplies: [] };
+  }
+  st.step = "confirm";
+  const s = c.services.find((x: Service) => x.id === st.serviceId);
+  const d = c.doctors.find((x: Doctor) => x.id === st.doctorId) || defaultDoctor(c, s);
+  return {
+    reply: `أكّد معايا كده:\n${s?.name} (${egp(s?.priceEgp || 0)}) مع ${d.name}\n${fmtDate(st.date)} الساعة ${fmtTime(st.time)}\nباسم ${st.name} — ${st.phone}\nأحجزها؟`,
+    quickReplies: QUICK.yesNo,
+  };
+}
+async function askTime(c: Ctx, st: State, note = ""): Promise<AssistantResult> {
+  const s = c.services.find((x: Service) => x.id === st.serviceId);
+  const doctor = c.doctors.find((x: Doctor) => x.id === st.doctorId) || defaultDoctor(c, s);
+  st.doctorId = doctor.id;
+  const { closed, slots } = await availableSlots(st.date!, doctor.id);
+  if (closed) {
+    const closedDay = fmtDate(st.date!);
+    st.date = undefined; st.step = "day";
+    return { reply: `${note}${closedDay} إجازة عندنا للأسف. تحب يوم تاني؟ إحنا شغالين كل الأيام ما عدا الجمعة، من 10 الصبح لـ10 بالليل.`, quickReplies: QUICK.days };
+  }
+  if (!slots.length) {
+    const fullDay = fmtDate(st.date!);
+    st.date = undefined; st.step = "day";
+    return { reply: `${note}للأسف ${fullDay} مليان على الآخر مع ${doctor.name}. تحب نجرب يوم تاني؟`, quickReplies: QUICK.days };
+  }
+  st.step = "time";
+  const shown = slots.slice(0, 8);
+  return {
+    reply: `${note}${fmtDate(st.date!)} متاح: ${shown.map(fmtTime).join("، ")}${slots.length > shown.length ? " وغيرهم" : ""}. يناسبك الساعة كام؟`,
+    quickReplies: shown.slice(0, 4).map((x) => `الساعة ${fmtTime(x)}`),
+  };
+}
+async function advanceBooking(c: Ctx, st: State, source: string): Promise<AssistantResult> {
+  // Validate chosen time against real availability before confirming.
+  if (st.serviceId && st.date && st.time) {
+    const s = c.services.find((x: Service) => x.id === st.serviceId);
+    const doctor = c.doctors.find((x: Doctor) => x.id === st.doctorId) || defaultDoctor(c, s);
+    st.doctorId = doctor.id;
+    const { closed, slots } = await availableSlots(st.date, doctor.id);
+    if (closed || !slots.includes(st.time)) {
+      const wanted = fmtTime(st.time);
+      st.time = undefined;
+      if (closed) return askTime(c, st);
+      return askTime(c, st, `الساعة ${wanted} مش متاحة ${fmtDate(st.date)} للأسف. `);
+    }
+  }
+  if (st.serviceId && st.date && !st.time) return askTime(c, st);
+  return askNext(c, st);
+}
+async function createBooking(c: Ctx, st: State, source: string): Promise<AssistantResult> {
+  const s = c.services.find((x: Service) => x.id === st.serviceId)!;
+  const doctor = c.doctors.find((x: Doctor) => x.id === st.doctorId) || defaultDoctor(c, s);
+  try {
+    const b = await prisma.booking.create({
+      data: {
+        serviceId: s.id, doctorId: doctor.id, patientName: st.name!, phone: st.phone!,
+        date: st.date!, time: st.time!, source: source === "whatsapp" ? "whatsapp" : "ai-chat",
+      },
+    });
+    const firstName = st.name?.split(" ")[0] || "";
+    const bookedPhone = st.phone;
+    for (const k of Object.keys(st)) delete (st as any)[k];
+    st.lastServiceId = s.id; st.greeted = true;
+    return {
+      reply: `تم يا ${firstName}، حجزك اتسجل ✅\n${s.name} مع ${doctor.name} — ${fmtDate(b.date)} الساعة ${fmtTime(b.time)}\nرقم الحجز ${b.id}، وهنكلمك على ${bookedPhone} للتأكيد قبل الموعد.\nلو حصل ظرف، الإلغاء أو التأجيل مجانًا لحد 4 ساعات قبل الموعد.`,
+      quickReplies: ["العنوان فين؟", "مواعيدكم إيه؟"],
+    };
+  } catch {
+    st.time = undefined;
+    return askTime(c, st, "الموعد ده اتحجز من ثواني للأسف. ");
+  }
+}
+
+// ---------- factual answers ----------
+function hoursSummary(c: Ctx) {
+  const open = c.hours.filter((h: any) => !h.closed);
+  const closed = c.hours.filter((h: any) => h.closed);
+  const same = open.every((h: any) => h.openTime === open[0].openTime && h.closeTime === open[0].closeTime);
+  if (same)
+    return `شغالين كل يوم من ${fmtTime(open[0].openTime)} لـ${fmtTime(open[0].closeTime)}${closed.length ? `، ما عدا ${closed.map((h: any) => dayNames[h.dayOfWeek]).join(" و")} إجازة` : ""}.`;
+  return c.hours.map((h: any) => `${dayNames[h.dayOfWeek]}: ${h.closed ? "إجازة" : `${fmtTime(h.openTime)} لـ${fmtTime(h.closeTime)}`}`).join("\n");
+}
+function knowledge(c: Ctx, kw: string) {
+  return c.knowledge.find((k: any) => norm(k.title + " " + k.content).includes(kw));
+}
+
+// ---------- main deterministic engine ----------
+// Returns null when the message is off-script (LLM / warm fallback then).
+async function engine(c: Ctx, st: State, raw: string, source: string): Promise<AssistantResult | null> {
+  const t = norm(raw);
+  const service = findService(c, t);
+  const doctor = findDoctor(c, t);
+  const phone = findPhone(raw);
+  const date = findDate(t);
+  const time = findTime(t);
+  const yes = /^(اه|ايوه|ايوا|تمام|اوك|ok|موافق|اكد|اكدها|احجزها|يلا|ماشي|حاضر)(\s|$)/.test(t);
+  const no = /^(لا|مش دلوقتي|بعدين|خلاص)(\s|$)/.test(t);
+
+  // --- inside cancel flow ---
+  if (st.step === "cancel_phone") {
+    if (!phone) return { reply: "اكتب رقم الموبايل اللي حجزت بيه (11 رقم بيبدأ بـ01) وأنا ألاقي الحجز.", quickReplies: [] };
+    const bookings = await prisma.booking.findMany({ where: { phone, status: "pending" }, orderBy: { id: "desc" } });
+    const upcoming = bookings.filter((b: any) => b.date >= cairoNow().date);
+    if (!upcoming.length) {
+      delete st.step;
+      return { reply: `مش لاقي حجز جاي على الرقم ده. لو الحجز باسم أو رقم تاني قولي، أو كلمنا على ${clinic.phoneDisplay} وهنساعدك.`, quickReplies: QUICK.main };
+    }
+    const b = upcoming[0];
+    const s = c.services.find((x: Service) => x.id === b.serviceId);
+    st.step = "cancel_confirm"; st.cancelBookingId = b.id;
+    return { reply: `لقيت حجز ${s?.name || ""} ${fmtDate(b.date)} الساعة ${fmtTime(b.time)} باسم ${b.patientName}. ألغيه؟`, quickReplies: ["أيوه الغيه", "لأ سيبه"] };
+  }
+  if (st.step === "cancel_confirm") {
+    if (yes || has(t, "الغيه", "الغي")) {
+      await prisma.booking.update({ where: { id: st.cancelBookingId }, data: { status: "cancelled" } });
+      delete st.step; delete st.cancelBookingId;
+      return { reply: "تمام، الحجز اتلغى. لو حبيت تحجز في وقت تاني أنا موجود.", quickReplies: QUICK.main };
+    }
+    delete st.step; delete st.cancelBookingId;
+    return { reply: "تمام، سيبته زي ما هو. محتاج حاجة تانية؟", quickReplies: QUICK.main };
+  }
+
+  // --- cancel / change intent ---
+  if (has(t, "الغي الحجز", "الغاء الحجز", "عايز الغي", "احذف الحجز") || (has(t, "الغي") && has(t, "حجز", "موعد", "معاد"))) {
+    st.step = "cancel_phone";
+    return { reply: "حاضر، ألغي لك. رقم الموبايل اللي حجزت بيه إيه؟", quickReplies: [] };
+  }
+  if (has(t, "اغير معادي", "اغير الموعد", "اجل الحجز", "تاجيل", "انقل الحجز", "اغير الحجز")) {
+    st.step = "cancel_phone";
+    return { reply: "تمام، نغيّره. ألغي القديم الأول وبعدين نحجز معاد جديد. رقم موبايلك اللي حجزت بيه إيه؟", quickReplies: [] };
+  }
+
+  // --- medical: never advise, always route to a visit ---
+  const medical = has(t, "وجع", "بيوجع", "ورم", "تورم", "نزيف", "بينزف", "مسكن", "مضاد حيوي", "حساسيه", "خراج", "اتكسر", "سخونيه", "صديد") || /(^|\s)(الم|دواء|دوا|كسر)(\s|$)/.test(t);
+  const wantsBook = has(t, "احجز", "حجز", "موعد", "معاد", "اجي", "زياره");
+  if (medical && !wantsBook) {
+    st.offerBook = true; st.lastServiceId = c.services.find((s: Service) => norm(s.name).includes("كشف"))?.id;
+    return {
+      reply: `ألف سلامة عليك. أنا مقدرش أشخّص أو أوصف علاج من الشات، ده لازم الدكتور يشوفك بنفسه. لو الوجع شديد أو فيه ورم، كلمنا على ${clinic.phoneDisplay} وهنحاول نلاقي لك أقرب معاد طوارئ النهاردة. تحب أحجز لك كشف؟`,
+      quickReplies: ["أيوه احجز كشف", "العنوان فين؟"],
+    };
+  }
+
+  // --- inside booking flow: treat message as the answer ---
+  const inFlow = !!st.step; // cancel steps returned above
+  const questionInterrupt = has(t, "بكام", "سعر", "اسعار", "مواعيد", "عنوان", "فين", "تقسيط", "فيزا") && !yes;
+  if (inFlow && has(t, "سيبك", "مش عايز اكمل", "الغي") && !has(t, "حجز")) {
+    Object.assign(st, { greeted: true }); delete st.step;
+    return { reply: "تمام، وقفنا الحجز. لو احتجت أي حاجة تانية قولي.", quickReplies: QUICK.main };
+  }
+  if (inFlow && !questionInterrupt) {
+    if (service) st.serviceId = service.id;
+    if (doctor) st.doctorId = doctor.id;
+    if (date) st.date = date;
+    if (time) st.time = time;
+    if (phone) st.phone = phone;
+    const name = findName(raw, t);
+    if (name) st.name = name;
+    else if (st.step === "name" && /^[\u0600-\u06FF\s]{3,40}$/.test(raw.trim()) && !service && !date)
+      st.name = raw.trim();
+    if (st.step === "confirm") {
+      if (yes) return createBooking(c, st, source);
+      if (no || has(t, "غير")) {
+        st.time = undefined; st.date = undefined;
+        return { reply: "تمام، نغيّر إيه؟ اليوم ولا الساعة؟ قولي اليوم والساعة اللي يناسبوك.", quickReplies: QUICK.days };
+      }
+    }
+    if (st.step === "phone" && !phone && /\d/.test(t))
+      return { reply: "الرقم ده شكله ناقص. اكتبه 11 رقم بيبدأ بـ01، زي 01001234567.", quickReplies: [] };
+    if (st.step === "time" && !time && !date && !service)
+      return askTime(c, st, yes ? "تمام، " : "معلش، مفهمتش الساعة. ");
+    return advanceBooking(c, st, source);
+  }
+
+  // --- accept a booking offer ("أيوه احجز" after price/medical) ---
+  if ((yes || has(t, "احجزها", "احجزه")) && (st.offerBook || st.lastServiceId) && !service) {
+    st.offerBook = false;
+    if (st.lastServiceId) st.serviceId = st.lastServiceId;
+    if (date) st.date = date;
+    if (time) st.time = time;
+    return advanceBooking(c, st, source);
+  }
+  if (no && st.offerBook) {
+    st.offerBook = false;
+    return { reply: "تمام، براحتك. لو احتجت تعرف سعر أو معاد في أي وقت أنا هنا.", quickReplies: QUICK.main };
+  }
+
+  // --- booking intent (may carry partial info) ---
+  if (wantsBook || (service && (date || time))) {
+    if (service) st.serviceId = service.id;
+    else if (st.lastServiceId && has(t, "احجزه", "احجزها", "ده", "دي")) st.serviceId = st.lastServiceId;
+    if (doctor) st.doctorId = doctor.id;
+    if (date) st.date = date;
+    if (time) st.time = time;
+    if (phone) st.phone = phone;
+    const name = findName(raw, t);
+    if (name) st.name = name;
+    st.offerBook = false;
+    return advanceBooking(c, st, source);
+  }
+
+  // --- duration follow-up ("بياخد وقت قد ايه؟") ---
+  if (has(t, "وقت قد", "بياخد وقت", "مده", "بيستغرق", "كام دقيقه", "قد ايه وقت")) {
+    const s = service || c.services.find((x: Service) => x.id === st.lastServiceId);
+    if (s) {
+      st.lastServiceId = s.id; st.offerBook = true;
+      const extra = norm(s.name).includes("تبييض") ? " ويفضل تبعد عن المشروبات الملونة 48 ساعة بعدها." : "";
+      return { reply: `${s.name} بياخد حوالي ${s.durationMin} دقيقة في العيادة.${extra} تحب أحجز لك؟`, quickReplies: ["أيوه احجز", "الأسعار"] };
+    }
+  }
+
+  // --- prices ---
+  if (has(t, "اشعه", "بانوراما") && has(t, "بكام", "سعر", "كام", "تشمل", "يشمل")) {
+    const k = knowledge(c, "اشعه");
+    if (k) return { reply: `${k.content} تحب تحجز كشف؟`, quickReplies: ["أيوه احجز كشف", "الأسعار"] };
+  }
+  if (has(t, "بكام", "سعر", "اسعار", "تكلفه", "تكلف", "كام فلوس", "بقد ايه")) {
+    if (service) {
+      st.lastServiceId = service.id; st.offerBook = true;
+      return {
+        reply: `${service.name} بـ${egp(service.priceEgp)}، وبياخد حوالي ${service.durationMin} دقيقة. ${service.description}\nتحب أحجز لك معاد؟`,
+        quickReplies: ["أيوه احجز", "مواعيدكم إيه؟", "العنوان فين؟"],
+      };
+    }
+    return {
+      reply: "دي أسعارنا:\n" + c.services.map((s: Service) => `• ${s.name}: ${egp(s.priceEgp)}`).join("\n") + "\nتحب تحجز خدمة معينة؟",
+      quickReplies: QUICK.services,
+    };
+  }
+  if (service && has(t, "ايه", "عباره", "بتعملوا", "عندكم", "متاح")) {
+    st.lastServiceId = service.id; st.offerBook = true;
+    return { reply: `أيوه، عندنا ${service.name} بـ${egp(service.priceEgp)}. ${service.description} تحب أحجز لك؟`, quickReplies: ["أيوه احجز", "الأسعار"] };
+  }
+
+  // --- hours ---
+  if (has(t, "شغالين", "فاتحين", "بتفتحوا", "مواعيد", "بتقفلوا", "اجازه", "الساعه كام بتفتح")) {
+    const dayAsked = DAY_WORDS.find(([re]) => re.test(t));
+    if (dayAsked) {
+      const h = c.hours.find((x: any) => x.dayOfWeek === dayAsked[1]);
+      if (h?.closed) return { reply: `لا، ${dayNames[dayAsked[1]]} إجازة عندنا. باقي الأيام شغالين من 10 الصبح لـ10 بالليل. تحب تحجز يوم تاني؟`, quickReplies: QUICK.days };
+      if (h) return { reply: `أيوه، ${dayNames[dayAsked[1]]} شغالين من ${fmtTime(h.openTime)} لـ${fmtTime(h.closeTime)}. تحب أحجز لك؟`, quickReplies: ["عايز أحجز", "الأسعار"] };
+    }
+    if (has(t, "النهارده", "انهارده")) {
+      const h = c.hours.find((x: any) => x.dayOfWeek === dayOfWeekOf(cairoNow().date));
+      if (h?.closed) return { reply: `النهارده إجازة للأسف. ${hoursSummary(c)}`, quickReplies: QUICK.days };
+      if (h) return { reply: `أيوه فاتحين النهاردة لحد ${fmtTime(h.closeTime)}. تحب أحجز لك معاد النهاردة؟`, quickReplies: ["عايز أحجز", "العنوان فين؟"] };
+    }
+    return { reply: hoursSummary(c) + " تحب أحجز لك معاد؟", quickReplies: ["عايز أحجز", "الأسعار"] };
+  }
+
+  // --- location ---
+  if (has(t, "مترو")) return { reply: "أقرب محطة مترو هي الاستاد، والعيادة في 14 شارع مصطفى النحاس بمدينة نصر، الدور الثالث. تحب أحجز لك؟", quickReplies: ["عايز أحجز", "مواعيدكم إيه؟"] };
+  if (has(t, "جراج", "اركن", "ركنه", "باركينج")) return { reply: "أيوه، فيه جراج مدفوع تحت المبنى على طول. العيادة في الدور الثالث، 14 شارع مصطفى النحاس، مدينة نصر.", quickReplies: ["عايز أحجز", "مواعيدكم إيه؟"] };
+  if (has(t, "عنوان", "مكانكم", "فين", "اوصل", "لوكيشن", "مكان العياده")) {
+    const k = knowledge(c, "العنوان");
+    return { reply: `${k?.content || clinic.address} تحب أحجز لك معاد؟`, quickReplies: ["عايز أحجز", "مواعيدكم إيه؟"] };
+  }
+
+  // --- payment / insurance / discounts ---
+  if (has(t, "تامين")) return { reply: `معنديش معلومة مؤكدة عن التعامل مع شركات التأمين، فمش عايز أقولك حاجة غلط. كلمنا على ${clinic.phoneDisplay} وهنأكد لك على طول. اللي أعرفه إننا بنقبل كاش وفيزا وإنستا باي.`, quickReplies: ["الأسعار", "عايز أحجز"] };
+  if (has(t, "خصم", "خصومات", "عروض", "عرض")) return { reply: `مش مذكور عندي خصم شغال دلوقتي، فالأسعار اللي بقولها هي المعلنة. لو فيه عرض جديد فريق العيادة هيأكده لك على ${clinic.phoneDisplay}. تحب تعرف سعر خدمة معينة؟`, quickReplies: QUICK.services };
+  if (has(t, "تقسيط", "اقساط", "دفعات")) {
+    const k = knowledge(c, "تقسيط");
+    return { reply: `${k?.content || "التقسيط متاح للزراعة والتقويم والفينير على دفعات أثناء خطة العلاج."} تحب تحجز كشف ونرتب الخطة؟`, quickReplies: ["أيوه احجز كشف", "الأسعار"] };
+  }
+  if (has(t, "فيزا", "انستا", "كاش", "دفع", "ادفع", "محفظه")) {
+    const k = knowledge(c, "الدفع");
+    return { reply: k?.content || "بنقبل كاش وفيزا وإنستا باي.", quickReplies: ["عايز أحجز", "الأسعار"] };
+  }
+  if (has(t, "تعقيم", "نضافه", "نظافه")) {
+    const k = knowledge(c, "تعقيم");
+    if (k) return { reply: k.content, quickReplies: ["عايز أحجز", "الأسعار"] };
+  }
+
+  // --- doctors ---
+  if (doctor) {
+    return { reply: `${doctor.name} — ${doctor.title}، تخصص ${doctor.specialty}. ${doctor.bio} تحب أحجز لك مع ${doctor.name.split(" ")[1] || doctor.name}؟`, quickReplies: ["عايز أحجز", "الأسعار"] };
+  }
+  if (has(t, "دكتور", "دكتوره", "اطباء", "الدكاتره") || /(^|\s)مين\s+(الدكتور|الدكتوره|عندكم|بيشتغل)/.test(t)) {
+    if (service) {
+      const d = defaultDoctor(c, service);
+      st.lastServiceId = service.id;
+      return { reply: `${service.name} بيعمله ${d.name} (${d.title}). تحب أحجز لك معاه؟`, quickReplies: ["أيوه احجز", "الأسعار"] };
+    }
+    return {
+      reply: "عندنا 3 دكاترة:\n" + c.doctors.map((d: Doctor) => `• ${d.name} — ${d.title}`).join("\n") + "\nتحب تحجز مع حد معين؟",
+      quickReplies: ["عايز أحجز", "الأسعار"],
+    };
+  }
+
+  // --- identity / greeting / thanks / bye ---
+  if (has(t, "انت مين", "انتي مين", "بتعمل ايه", "انت ايه", "اسمك ايه"))
+    return { reply: `أنا مساعد ${clinic.name} ${clinic.tagline}. أقدر أقولك الأسعار والمواعيد وأحجز لك معاد على طول. محتاج إيه؟`, quickReplies: QUICK.main };
+  if (has(t, "ازيك", "عامل ايه", "اخبارك"))
+    return { reply: "تمام الحمد لله، إزيك إنت؟ أقدر أساعدك في حجز أو سعر خدمة أو مواعيدنا. تحب إيه؟", quickReplies: QUICK.main };
+  if (has(t, "السلام عليكم", "سلام", "مرحبا", "اهلا", "هاي", "صباح الخير", "مساء الخير", "هلا")) {
+    const first = !st.greeted; st.greeted = true;
+    return { reply: `${first ? "وعليكم السلام، " : ""}أهلًا بيك في ${clinic.name}. أقدر أساعدك في الأسعار والمواعيد والحجز. تحب إيه؟`, quickReplies: QUICK.main };
+  }
+  if (has(t, "شكرا", "تسلم", "ميرسي", "thanks"))
+    return { reply: "العفو، تحت أمرك في أي وقت. لو احتجت تحجز أو تسأل عن حاجة أنا موجود.", quickReplies: QUICK.main };
+  if (has(t, "مع السلامه", "باي", "سلامات"))
+    return { reply: "مع السلامة، نورتنا. لو احتجت أي حاجة كلمنا أو ابعت هنا.", quickReplies: [] };
+  if (has(t, "تمام", "ماشي", "اوك") && t.split(" ").length <= 3)
+    return { reply: "تمام. تحب أكمل معاك في حاجة؟ أقدر أحجز لك أو أقولك الأسعار والمواعيد.", quickReplies: QUICK.main };
+
+  if (phone || findName(raw, t)) {
+    if (phone) st.phone = phone;
+    const nm = findName(raw, t);
+    if (nm) st.name = nm;
+    return advanceBooking(c, st, source);
+  }
+  if (service) {
+    st.lastServiceId = service.id; st.offerBook = true;
+    return { reply: `${service.name} بـ${egp(service.priceEgp)} وبياخد حوالي ${service.durationMin} دقيقة. تحب أحجز لك معاد؟`, quickReplies: ["أيوه احجز", "مواعيدكم إيه؟"] };
+  }
+  if (has(t, "مطعم", "اكل", "فيلم", "كوره", "طقس", "جو عامل"))
+    return { reply: "دي بره تخصصي، أنا بتاع العيادة بس 😄 أقدر أساعدك في الأسعار والمواعيد والحجز. تحب إيه؟", quickReplies: QUICK.main };
+
+  return null; // off-script → LLM if configured, else warm fallback
+}
+
+// ---------- LLM layer (off-script only, grounded, history-aware) ----------
 function contextText(c: Ctx) {
   return [
     `العيادة: ${clinic.name} ${clinic.tagline} — ${clinic.address} — تليفون ${clinic.phoneDisplay}`,
     "الخدمات والأسعار:",
-    ...c.services.map((s) => `- ${s.name}: ${fmtEgp(s.priceEgp)} (${s.durationMin} دقيقة) — ${s.description}`),
+    ...c.services.map((s: Service) => `- ${s.name}: ${egp(s.priceEgp)} (${s.durationMin} دقيقة) — ${s.description}`),
     "الأطباء:",
-    ...c.doctors.map((d) => `- ${d.name}، ${d.title} (${d.specialty})`),
-    "مواعيد العمل:",
-    ...c.hours.map((h) => `- ${dayNames[h.dayOfWeek]}: ${h.closed ? "إجازة" : `${h.openTime} إلى ${h.closeTime}`}`),
+    ...c.doctors.map((d: Doctor) => `- ${d.name}، ${d.title} (${d.specialty}). ${d.bio}`),
+    `مواعيد العمل: ${hoursSummary(c)}`,
     "معلومات إضافية:",
-    ...c.knowledge.map((k) => `- ${k.title}: ${k.content}`),
+    ...c.knowledge.map((k: any) => `- ${k.title}: ${k.content}`),
   ].join("\n");
 }
-
-const norm = (s: string) =>
-  s.replace(/[إأآ]/g, "ا").replace(/ة/g, "ه").replace(/ى/g, "ي").toLowerCase();
-
-function findService(c: Ctx, text: string) {
-  const t = norm(text);
-  return c.services.find((s) => norm(s.name).split(" ").some((w) => w.length > 3 && t.includes(w)));
-}
-
-async function tryBookFromText(c: Ctx, text: string, source: string) {
-  const phone = text.match(/01[0125]\d{8}/)?.[0];
-  const service = findService(c, text);
-  if (!phone || !service) return null;
-  const days = nextDays(7);
-  const day = days.find((d) => text.includes(dayNames[d.dayOfWeek])) || days[1];
-  const timeMatch = text.match(/\b([01]?\d|2[0-3])(?::00)?\s*(صباحا|مساء|م|ص)?/);
-  const doctor = c.doctors[0];
-  const { closed, slots } = await availableSlots(day.date, doctor.id);
-  if (closed || slots.length === 0)
-    return `للأسف لا توجد مواعيد متاحة يوم ${dayNames[day.dayOfWeek]}. جرّب يومًا آخر أو احجز من صفحة الحجز.`;
-  let time = slots[0];
-  if (timeMatch) {
-    let h = parseInt(timeMatch[1], 10);
-    if (h < 10) h += 12; // "الساعة 5" in clinic hours means 17:00
-    const wanted = `${String(h).padStart(2, "0")}:00`;
-    if (slots.includes(wanted)) time = wanted;
-    else return `الموعد ${wanted} غير متاح يوم ${dayNames[day.dayOfWeek]}. المتاح: ${slots.join("، ")}. اختر موعدًا وسأحجزه لك.`;
-  }
-  const nameMatch = text.match(/(?:اسمي|أنا)\s+([\u0600-\u06FF]+(?:\s+[\u0600-\u06FF]+)?)/);
-  try {
-    const b = await prisma.booking.create({
-      data: {
-        serviceId: service.id, doctorId: doctor.id,
-        patientName: nameMatch?.[1] || "حجز عبر المساعد",
-        phone, date: day.date, time, source,
-      },
-    });
-    return `تم الحجز بنجاح ✅\nالخدمة: ${service.name} (${fmtEgp(service.priceEgp)})\nالطبيب: ${doctor.name}\nالموعد: ${dayNames[day.dayOfWeek]} ${day.date} الساعة ${time}\nرقم الحجز: ${b.id}\nسنتصل بك على ${phone} للتأكيد. للإلغاء أو التأجيل قبل الموعد بـ4 ساعات على الأقل مجانًا.`;
-  } catch {
-    return "هذا الموعد تم حجزه للتو. اختر موعدًا آخر من فضلك.";
-  }
-}
-
-function fallbackAnswer(c: Ctx, text: string) {
-  const t = norm(text);
-  if (/(الم|وجع|تورم|نزيف|حساسيه|دواء|علاجي|تشخيص)/.test(t))
-    return `أفهم إنك تعاني، لكن لا أستطيع تقديم نصيحة طبية. الأفضل تحجز كشفًا ليقيّم الطبيب حالتك، أو اتصل بالعيادة على ${clinic.phoneDisplay} لحالات الطوارئ. هل أحجز لك أقرب موعد؟`;
-  const service = findService(c, text);
-  if (service && /(سعر|بكام|كام|تكلفه|ثمن)/.test(t))
-    return `${service.name}: ${fmtEgp(service.priceEgp)}، ومدة الجلسة حوالي ${service.durationMin} دقيقة. ${service.description}\nهل تريد أن أحجز لك موعدًا؟ اكتب اسمك ورقم موبايلك واليوم المناسب.`;
-  if (/(سعر|اسعار|بكام)/.test(t))
-    return "أسعارنا:\n" + c.services.map((s) => `- ${s.name}: ${fmtEgp(s.priceEgp)}`).join("\n") + "\nهل تريد حجز خدمة معينة؟";
-  if (/(مواعيد|بتفتحوا|فاتحين|الساعه كام|اجازه)/.test(t))
-    return "مواعيد العمل:\n" + c.hours.map((h) => `- ${dayNames[h.dayOfWeek]}: ${h.closed ? "إجازة" : `من ${h.openTime} إلى ${h.closeTime}`}`).join("\n");
-  if (/(عنوان|مكان|فين|اوصل)/.test(t)) {
-    const k = c.knowledge.find((x) => x.title.includes("العنوان"));
-    return k ? k.content : clinic.address;
-  }
-  if (/(دفع|تقسيط|فيزا|انستا)/.test(t)) {
-    const k = c.knowledge.find((x) => x.title.includes("الدفع"));
-    if (k) return k.content;
-  }
-  if (/(الغاء|تاجيل|الغي)/.test(t)) {
-    const k = c.knowledge.find((x) => x.title.includes("إلغاء"));
-    if (k) return k.content;
-  }
-  if (/(دكتور|اطباء|مين)/.test(t))
-    return "أطباؤنا:\n" + c.doctors.map((d) => `- ${d.name}، ${d.title}`).join("\n");
-  if (/(حجز|احجز|موعد)/.test(t))
-    return "بكل سرور. اكتب لي: الخدمة المطلوبة، اليوم المناسب، اسمك، ورقم موبايلك (مثال: احجز تنظيف يوم الأحد الساعة 5، اسمي أحمد علي، 01001234567) وسأحجز لك فورًا. أو احجز بنفسك من صفحة الحجز.";
-  if (/(سلام|مرحبا|اهلا|صباح|مساء)/.test(t))
-    return `أهلًا بك في ${clinic.name} ${clinic.tagline}. أقدر أساعدك في الأسعار والمواعيد والحجز. ما الذي تحتاجه؟`;
-  return `أقدر أساعدك في أسعار الخدمات ومواعيد العمل والحجز. جرّب تسأل: "بكام التبييض؟" أو "مواعيدكم إيه؟" أو اكتب "عايز أحجز". ولو سؤالك خارج ذلك، اتصل بنا على ${clinic.phoneDisplay} وسيرد عليك فريق العيادة.`;
-}
-
-// Provider order per RESEARCH.md: Gemini (Egypt, no card, best Arabic)
-// → Groq → OpenRouter free → OpenAI. All OpenAI-compatible.
 function provider() {
   if (process.env.GEMINI_API_KEY)
     return { key: process.env.GEMINI_API_KEY, base: "https://generativelanguage.googleapis.com/v1beta/openai", model: process.env.AI_MODEL || "gemini-3.8-flash" };
@@ -121,35 +542,65 @@ function provider() {
     return { key: process.env.OPENAI_API_KEY, base: process.env.AI_BASE_URL || "https://api.openai.com/v1", model: process.env.AI_MODEL || "gpt-4o-mini" };
   return null;
 }
-
-export async function assistantReply(text: string, source = "web") {
-  const c = await clinicContext();
-  // Booking creation is deterministic code, never left to the LLM.
-  const booked = await tryBookFromText(c, text, source === "whatsapp" ? "whatsapp" : "ai-chat");
-  if (booked) return booked;
-
+async function llmReply(c: Ctx, sid: string, text: string): Promise<string | null> {
   const p = provider();
-  if (!p) return fallbackAnswer(c, text);
+  if (!p) return null;
   try {
+    const history = await prisma.chatMessage.findMany({
+      where: { sessionId: sid }, orderBy: { id: "desc" }, take: 10,
+    });
+    const msgs = history.reverse().map((m: any) => ({
+      role: m.role === "assistant" ? "assistant" : "user", content: m.content,
+    }));
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 9000);
     const res = await fetch(`${p.base}/chat/completions`, {
-      method: "POST",
+      method: "POST", signal: ctrl.signal,
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${p.key}` },
       body: JSON.stringify({
-        model: p.model,
-        temperature: 0.2,
+        model: p.model, temperature: 0.4, max_tokens: 350,
         messages: [
           {
             role: "system",
-            content: `أنت مساعد ${clinic.name} ${clinic.tagline}. أجب بالعربية المصرية المهذبة وباختصار، فقط من المعلومات التالية. لا تخترع أسعارًا أو مواعيد. لا تقدم نصيحة طبية؛ حوّل الحالات الطبية لحجز كشف أو الاتصال بالعيادة. لو المعلومة غير موجودة قل إن فريق العيادة سيرد واذكر رقم الهاتف. للحجز اطلب: الخدمة واليوم والاسم ورقم الموبايل.\n\n${contextText(c)}`,
+            content: `إنت مساعد استقبال ${clinic.name} ${clinic.tagline}. رد بالعامية المصرية الطبيعية، قصير ودافي، سطرين تلاتة بالكتير، من غير فصحى ومن غير كلام إعلاني.
+القواعد: جاوب فقط من المعلومات اللي تحت. متخترعش أسعار ولا مواعيد ولا خصومات ولا تأمين. لو المعلومة مش موجودة، قول بصراحة إنك مش متأكد وإن فريق العيادة يأكدها على ${clinic.phoneDisplay}. متقدمش نصيحة طبية أبدًا؛ حوّل أي أعراض لحجز كشف. الحجز بيتم من الشات نفسه، فلو العميل عايز يحجز قوله يكتب «عايز أحجز» وهنمشي خطوة خطوة. لو السؤال بره العيادة، رد بلطف وارجع لخدمات العيادة.
+
+${contextText(c)}`,
           },
+          ...msgs,
           { role: "user", content: text },
         ],
       }),
     });
-    if (!res.ok) return fallbackAnswer(c, text);
+    clearTimeout(timer);
+    if (!res.ok) return null;
     const data = await res.json();
-    return data.choices?.[0]?.message?.content?.trim() || fallbackAnswer(c, text);
-  } catch {
-    return fallbackAnswer(c, text);
+    const reply = data.choices?.[0]?.message?.content?.trim();
+    if (!reply) return null;
+    // Guard: discard any reply quoting a price that is not a real clinic price.
+    const realPrices = new Set(c.services.map((s: Service) => s.priceEgp));
+    const quoted = [...reply.replace(/[٠-٩]/g, (d: string) => String("٠١٢٣٤٥٦٧٨٩".indexOf(d)))
+      .matchAll(/([\d,]{2,})\s*جنيه/g)].map((m) => Number(m[1].replace(/,/g, "")));
+    if (quoted.some((q) => !realPrices.has(q))) return null;
+    return reply;
+  } catch { return null; }
+}
+
+function warmFallback(st: State): AssistantResult {
+  return {
+    reply: `معلش، دي مش عندي معلومة مؤكدة عنها فمش عايز أفتي عليك. أقدر أساعدك في الأسعار والمواعيد والحجز، أو كلم فريق العيادة على ${clinic.phoneDisplay} وهيردوا عليك. تحب أحجز لك ولا تعرف سعر خدمة؟`,
+    quickReplies: QUICK.main,
+  };
+}
+
+export async function assistantReply(text: string, source = "web", sessionId = "anon"): Promise<AssistantResult> {
+  const c = await clinicContext();
+  const st = await loadState(sessionId);
+  let result = await engine(c, st, text, source);
+  if (!result) {
+    const llm = await llmReply(c, sessionId, text);
+    result = llm ? { reply: llm, quickReplies: QUICK.main } : warmFallback(st);
   }
+  await saveState(sessionId, st);
+  return result;
 }
