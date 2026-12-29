@@ -48,15 +48,21 @@ export default async function Home() {
             </div>
             <p className="mt-5 text-neutral-500">للحجز الهاتفي: <span dir="ltr" className="font-semibold text-neutral-800">{clinic.phoneDisplay}</span></p>
           </div>
-          <div className="rounded-3xl bg-[#0e5a4d] p-8 text-white md:p-10">
-            <h2 className="text-2xl font-bold">ليه مرضانا بيختارونا؟</h2>
-            <ul className="mt-6 space-y-5 text-[17px] leading-8">
-              <li><strong>أسعار معلنة:</strong> كل خدمة بسعرها على الموقع، من غير مفاجآت.</li>
-              <li><strong>خطة قبل العلاج:</strong> نشرح الخيارات والتكلفة والمدة قبل أي خطوة.</li>
-              <li><strong>تعقيم صارم:</strong> أدوات معقمة بالأوتوكلاف وتُفتح أمامك.</li>
-              <li><strong>متابعة بعد الجلسة:</strong> نتواصل معك للاطمئنان وتذكيرك بموعدك.</li>
-            </ul>
+          <div className="relative">
+            <img src="/images/hero.jpg" alt="غرفة علاج أسنان حديثة ومضيئة بتجهيزات متطورة في عيادة نور" className="aspect-[4/3] w-full rounded-[2rem] object-cover shadow-xl" />
+            <div className="absolute bottom-5 right-5 rounded-2xl bg-white/95 px-5 py-4 shadow-lg backdrop-blur">
+              <p className="font-extrabold text-[#0e5a4d]">حجز في دقيقة</p>
+              <p className="text-sm text-neutral-600">من الموقع أو الشات أو واتساب — وموعدك بيتسجل فورًا</p>
+            </div>
           </div>
+        </div>
+      </section>
+
+      <section className="border-b border-neutral-100 bg-white">
+        <div className="mx-auto grid max-w-6xl grid-cols-2 gap-6 px-5 py-10 text-center md:grid-cols-4">
+          {[["أسعار معلنة", "كل خدمة بسعرها قبل ما تبدأ"], ["خطة علاج مكتوبة", "الخيارات والتكلفة والمدة بوضوح"], ["تعقيم صارم", "أدوات معقمة بالأوتوكلاف وتُفتح أمامك"], ["مواعيد مسائية", "حتى 10 بالليل، السبت للخميس"]].map(([t, d]) => (
+            <div key={t}><p className="text-lg font-extrabold text-[#0e5a4d]">{t}</p><p className="mt-1 text-sm text-neutral-500">{d}</p></div>
+          ))}
         </div>
       </section>
 
@@ -93,6 +99,43 @@ export default async function Home() {
                 <p className="mt-3 leading-8 text-neutral-600">{d.bio}</p>
               </article>
             ))}
+          </div>
+        </div>
+      </section>
+
+      <section className="mx-auto max-w-6xl px-5 py-16 md:py-20">
+        <h2 className="text-3xl font-extrabold">جوه العيادة</h2>
+        <p className="mt-2 text-neutral-500">صور توضيحية لأجواء العيادة وتجهيزاتها.</p>
+        <div className="mt-10 grid gap-4 md:grid-cols-3">
+          <figure className="overflow-hidden rounded-3xl md:col-span-2">
+            <img src="/images/dentist.jpg" alt="طبيب أسنان يفحص مريضة على كرسي العلاج داخل العيادة" className="aspect-[16/10] w-full object-cover transition duration-500 hover:scale-[1.03]" loading="lazy" />
+          </figure>
+          <figure className="overflow-hidden rounded-3xl">
+            <img src="/images/smile.jpg" alt="مريض يبتسم أثناء اختيار درجة لون الأسنان مع طبيب الأسنان" className="aspect-[16/10] h-full w-full object-cover transition duration-500 hover:scale-[1.03] md:aspect-auto" loading="lazy" />
+          </figure>
+          <figure className="overflow-hidden rounded-3xl">
+            <img src="/images/equipment.jpg" alt="غرفة علاج مجهزة بأدوات أسنان معقمة جاهزة لاستقبال المريض" className="aspect-[16/10] w-full object-cover transition duration-500 hover:scale-[1.03]" loading="lazy" />
+          </figure>
+          <figure className="overflow-hidden rounded-3xl">
+            <img src="/images/reception.jpg" alt="منطقة استقبال واسعة ومضيئة في عيادة أسنان حديثة" className="aspect-[16/10] w-full object-cover transition duration-500 hover:scale-[1.03]" loading="lazy" />
+          </figure>
+          <figure className="overflow-hidden rounded-3xl">
+            <img src="/images/family.jpg" alt="أب وابنته يناقشان خطة علاج الأسنان مع الطبيب" className="aspect-[16/10] w-full object-cover transition duration-500 hover:scale-[1.03]" loading="lazy" />
+          </figure>
+        </div>
+        <div className="mt-16 grid items-center gap-10 md:grid-cols-2">
+          <img src="/images/cleaning.jpg" alt="تنظيف وإزالة جير الأسنان بأدوات دقيقة داخل العيادة" className="aspect-[4/3] w-full rounded-[2rem] object-cover shadow-lg" loading="lazy" />
+          <div>
+            <h2 className="text-3xl font-extrabold">زيارتك الأولى هتمشي إزاي؟</h2>
+            <ol className="mt-8 space-y-6">
+              {[["كشف وفحص شامل", "نسمع شكوتك ونفحص أسنانك، وأشعة عند الحاجة فقط."], ["خطة وسعر واضحين", "الخيارات والتكلفة والمدة مكتوبة قبل أي إجراء."], ["علاج هادي خطوة خطوة", "بنشرح كل خطوة قبل تنفيذها، وتقدر توقفنا في أي لحظة."], ["متابعة بعد الجلسة", "نتواصل للاطمئنان عليك ونذكّرك بموعد المتابعة."]].map(([t, d], i) => (
+                <li key={t} className="flex gap-4">
+                  <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[#0e5a4d] font-extrabold text-white">{i + 1}</span>
+                  <div><p className="text-lg font-bold">{t}</p><p className="text-neutral-600">{d}</p></div>
+                </li>
+              ))}
+            </ol>
+            <Link href="/book" className="mt-8 inline-block rounded-xl bg-[#0e5a4d] px-7 py-3.5 font-bold text-white hover:bg-[#093f35]">احجز زيارتك الأولى</Link>
           </div>
         </div>
       </section>
