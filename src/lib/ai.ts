@@ -537,59 +537,147 @@ function contextText(c: Ctx) {
     ...c.knowledge.map((k: any) => `- ${k.title}: ${k.content}`),
   ].join("\n");
 }
-function provider() {
-  if (process.env.GEMINI_API_KEY)
-    return { key: process.env.GEMINI_API_KEY, base: "https://generativelanguage.googleapis.com/v1beta/openai", model: process.env.AI_MODEL || "gemini-3.8-flash" };
-  if (process.env.GROQ_API_KEY)
-    return { key: process.env.GROQ_API_KEY, base: "https://api.groq.com/openai/v1", model: process.env.AI_MODEL || "openai/gpt-oss-120b" };
-  if (process.env.OPENROUTER_API_KEY)
-    return { key: process.env.OPENROUTER_API_KEY, base: "https://openrouter.ai/api/v1", model: process.env.AI_MODEL || "openrouter/free" };
-  if (process.env.OPENAI_API_KEY)
-    return { key: process.env.OPENAI_API_KEY, base: process.env.AI_BASE_URL || "https://api.openai.com/v1", model: process.env.AI_MODEL || "gpt-4o-mini" };
-  return null;
-}
-async function llmReply(c: Ctx, sid: string, text: string): Promise<string | null> {
-  const p = provider();
-  if (!p) return null;
-  try {
-    const history = await prisma.chatMessage.findMany({
-      where: { sessionId: sid }, orderBy: { id: "desc" }, take: 10,
+type Provider = { name: string; key: string; base: string; models: string[] };
+// Provider chain (env-driven, all OpenAI-compatible). Order: Gemini first
+// (best Arabic, free from Egypt), then free-no-card providers, then the rest.
+// Free tiers verified Dec 2026: Groq (no card, 10 RPM/100 RPD per model),
+// OpenRouter :free models (no card, 20 RPM/50 RPD), SambaNova (no card while
+// no payment method linked, 20 RPD/model, preview models). Cerebras now
+// needs a payment method for its $5 trial and Mistral's free API tier is
+// gone, so those two only run if a key is explicitly configured.
+// NOTE: no no-key endpoint is used. Pollinations' anonymous tier was tested
+// 2026-12-29 and returned 402 (shared per-IP/network daily limit already
+// exhausted, 1 req/45s, best-effort legacy API, unclear data routing) —
+// not reliable or privacy-acceptable for patient chat. A free Groq or
+// OpenRouter key is the dependable path.
+function providers(): Provider[] {
+  const list: Provider[] = [];
+  const env = process.env;
+  if (env.GEMINI_API_KEY) {
+    // Current Gemini models only (2.x returns 404/deprecated, observed live;
+    // a stale deprecated AI_MODEL in env is ignored rather than wasted).
+    const envModel = env.AI_MODEL;
+    const primary = envModel && !/^gemini-[12]\./.test(envModel) ? envModel : "gemini-3.8-flash";
+    list.push({
+      name: "gemini", key: env.GEMINI_API_KEY,
+      base: "https://generativelanguage.googleapis.com/v1beta/openai",
+      models: [...new Set([primary, "gemini-3.7-flash", "gemini-3.8-flash-lite"])],
     });
-    const msgs = history.reverse().map((m: any) => ({
-      role: m.role === "assistant" ? "assistant" : "user", content: m.content,
-    }));
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 9000);
-    const res = await fetch(`${p.base}/chat/completions`, {
-      method: "POST", signal: ctrl.signal,
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${p.key}` },
-      body: JSON.stringify({
-        model: p.model, temperature: 0.4, max_tokens: 350,
-        messages: [
-          {
-            role: "system",
-            content: `إنت مساعد استقبال ${clinic.name} ${clinic.tagline}. رد بالعامية المصرية الطبيعية، قصير ودافي، سطرين تلاتة بالكتير، من غير فصحى ومن غير كلام إعلاني.
+  }
+  if (env.GROQ_API_KEY)
+    list.push({ name: "groq", key: env.GROQ_API_KEY, base: "https://api.groq.com/openai/v1",
+      models: [...new Set([env.GROQ_MODEL || "openai/gpt-oss-120b", "qwen/qwen3.8-27b"])] });
+  if (env.OPENROUTER_API_KEY)
+    list.push({ name: "openrouter", key: env.OPENROUTER_API_KEY, base: "https://openrouter.ai/api/v1",
+      models: [...new Set([env.OPENROUTER_MODEL || "openrouter/free", "google/gemma-4-31b-it:free"])] });
+  if (env.SAMBANOVA_API_KEY)
+    list.push({ name: "sambanova", key: env.SAMBANOVA_API_KEY, base: "https://api.sambanova.ai/v1",
+      models: [...new Set([env.SAMBANOVA_MODEL || "gpt-oss-120b", "gemma-4-31B-it"])] });
+  if (env.CEREBRAS_API_KEY)
+    list.push({ name: "cerebras", key: env.CEREBRAS_API_KEY, base: "https://api.cerebras.ai/v1",
+      models: [env.CEREBRAS_MODEL || "gpt-oss-120b"] });
+  if (env.MISTRAL_API_KEY)
+    list.push({ name: "mistral", key: env.MISTRAL_API_KEY, base: "https://api.mistral.ai/v1",
+      models: [env.MISTRAL_MODEL || "mistral-small-latest"] });
+  if (env.OPENAI_API_KEY)
+    list.push({ name: "openai", key: env.OPENAI_API_KEY, base: env.AI_BASE_URL || "https://api.openai.com/v1",
+      models: [env.OPENAI_MODEL || "gpt-4o-mini"] });
+  return list;
+}
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+async function llmReply(c: Ctx, sid: string, text: string): Promise<string | null> {
+  const chain = providers();
+  if (!chain.length) return null;
+  const history = await prisma.chatMessage.findMany({
+    where: { sessionId: sid }, orderBy: { id: "desc" }, take: 10,
+  }).catch(() => []);
+  const msgs = history.reverse().map((m: any) => ({
+    role: m.role === "assistant" ? "assistant" : "user", content: m.content,
+  }));
+  const system = `إنت مساعد استقبال ${clinic.name} ${clinic.tagline}. رد بالعامية المصرية الطبيعية، قصير ودافي، سطرين تلاتة بالكتير، من غير فصحى ومن غير كلام إعلاني.
 القواعد: جاوب فقط من المعلومات اللي تحت. متخترعش أسعار ولا مواعيد ولا خصومات ولا تأمين. لو المعلومة مش موجودة، قول بصراحة إنك مش متأكد وإن فريق العيادة يأكدها على ${clinic.phoneDisplay}. متقدمش نصيحة طبية أبدًا؛ حوّل أي أعراض لحجز كشف. الحجز بيتم من الشات نفسه، فلو العميل عايز يحجز قوله يكتب «عايز أحجز» وهنمشي خطوة خطوة. لو السؤال بره العيادة، رد بلطف وارجع لخدمات العيادة.
 
-${contextText(c)}`,
-          },
-          ...msgs,
-          { role: "user", content: text },
-        ],
-      }),
-    });
-    clearTimeout(timer);
-    if (!res.ok) { console.error(`[ai] LLM HTTP ${res.status} model=${p.model}`); return null; }
-    const data = await res.json();
-    const reply = data.choices?.[0]?.message?.content?.trim();
-    if (!reply) return null;
-    // Guard: discard any reply quoting a price that is not a real clinic price.
-    const realPrices = new Set(c.services.map((s: Service) => s.priceEgp));
-    const quoted = [...reply.replace(/[٠-٩]/g, (d: string) => String("٠١٢٣٤٥٦٧٨٩".indexOf(d)))
-      .matchAll(/([\d,]{2,})\s*جنيه/g)].map((m) => Number(m[1].replace(/,/g, "")));
-    if (quoted.some((q) => !realPrices.has(q))) { console.error("[ai] LLM reply discarded: invented price"); return null; }
-    return reply;
-  } catch (e) { console.error(`[ai] LLM error: ${(e as Error)?.name || "unknown"}`); return null; }
+${contextText(c)}`;
+  const realPrices = new Set(c.services.map((s: Service) => s.priceEgp));
+
+  // Attempt queue: Gemini primary + routed fallback first (503s under load,
+  // observed live), then each other provider's primary model, then the
+  // remaining fallback models. ~20s total budget, max 7 attempts.
+  type Attempt = { p: Provider; model: string };
+  const queue: Attempt[] = [];
+  const gemini = chain.find((x) => x.name === "gemini");
+  if (gemini) queue.push({ p: gemini, model: gemini.models[0] }, ...(gemini.models[1] ? [{ p: gemini, model: gemini.models[1] }] : []));
+  for (const p of chain) if (p !== gemini) queue.push({ p, model: p.models[0] });
+  for (const p of chain) for (const model of p.models.slice(p === gemini ? 2 : 1)) queue.push({ p, model });
+  // Single-model providers still get retries on 429/503/timeout.
+  for (const p of chain) if (p.models.length === 1) queue.push({ p, model: p.models[0] }, { p, model: p.models[0] });
+
+  const MAX_ATTEMPTS = 7;
+  const deadline = Date.now() + 20_000;
+  const dead = new Set<string>(); // providers with a bad key: skip their other models
+  let attempt = 0;
+  for (let qi = 0; qi < queue.length; qi++) {
+    const { p, model } = queue[qi];
+    if (attempt >= MAX_ATTEMPTS || dead.has(p.name)) continue;
+    const remaining = deadline - Date.now();
+    if (remaining <= 500) break;
+    attempt++;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), Math.min(8_000, remaining));
+    let retryAfterMs: number | undefined;
+    let sameProviderNext = false;
+    try {
+      const res = await fetch(`${p.base}/chat/completions`, {
+        method: "POST", signal: ctrl.signal,
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${p.key}` },
+        body: JSON.stringify({
+          model, temperature: 0.4, max_tokens: 350,
+          messages: [{ role: "system", content: system }, ...msgs, { role: "user", content: text }],
+        }),
+      });
+      clearTimeout(timer);
+      if (!res.ok) {
+        console.error(`[ai] LLM attempt ${attempt} provider=${p.name} model=${model} HTTP ${res.status}`);
+        const ra = Number(res.headers.get("retry-after"));
+        if (Number.isFinite(ra) && ra > 0) retryAfterMs = ra * 1000;
+        // 429/503/404: try next model/provider. Other 4xx = bad key/config
+        // for this provider: skip its remaining models, try other providers.
+        if (!(res.status === 429 || res.status === 503 || res.status === 404)) dead.add(p.name);
+      } else {
+        const data = await res.json().catch(() => null);
+        const reply = data?.choices?.[0]?.message?.content?.trim();
+        if (reply) {
+          // Guard: discard any reply quoting a price that is not a real clinic price.
+          const quoted = [...reply.replace(/[٠-٩]/g, (d: string) => String("٠١٢٣٤٥٦٧٨٩".indexOf(d)))
+            .matchAll(/([\d,]{2,})\s*جنيه/g)].map((m) => Number(m[1].replace(/,/g, "")));
+          if (quoted.some((q) => !realPrices.has(q))) {
+            console.error(`[ai] LLM attempt ${attempt} provider=${p.name} model=${model} discarded: invented price`);
+          } else {
+            console.log(`[ai] LLM attempt ${attempt} provider=${p.name} model=${model} HTTP 200`);
+            return reply;
+          }
+        } else {
+          console.error(`[ai] LLM attempt ${attempt} provider=${p.name} model=${model} empty reply`);
+        }
+      }
+    } catch (e) {
+      clearTimeout(timer);
+      // Timeout (AbortError) and network errors: next model/provider.
+      console.error(`[ai] LLM attempt ${attempt} provider=${p.name} model=${model} error=${(e as Error)?.name || "unknown"}`);
+    }
+    const next = queue.slice(qi + 1).find((q) => !dead.has(q.p.name));
+    sameProviderNext = next?.p === p;
+    if (next && attempt < MAX_ATTEMPTS) {
+      // Short pause when switching providers; exponential backoff (honouring
+      // Retry-After, capped) when retrying the same provider.
+      const backoff = sameProviderNext
+        ? Math.min(retryAfterMs ?? 700 * 2 ** (attempt - 1), 4_000) + Math.random() * 300
+        : 250;
+      if (Date.now() + backoff >= deadline) break;
+      await sleep(backoff);
+    }
+  }
+  return null;
 }
 
 function warmFallback(st: State, raw = ""): AssistantResult {

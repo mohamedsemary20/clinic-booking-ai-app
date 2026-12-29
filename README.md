@@ -41,14 +41,22 @@ npm run dev        # http://localhost:3000
   مع نفس بيانات العيادة وتاريخ المحادثة، وبرومبت بيفرض العامية المصرية
   والاختصار وعدم اختراع أسعار (أي رد فيه سعر مش حقيقي بيترفض ويرجع
   للرد الحتمي). الأسعار والحجز نفسه دايمًا كود حتمي، مش متروك للنموذج.
-  الأولوية حسب `RESEARCH.md`: Gemini (مجاني من مصر، أفضل عربي، الموديل
-  الافتراضي `gemini-3.8-flash` وقابل للتغيير بـ`AI_MODEL`) ثم Groq ثم
-  OpenRouter ثم OpenAI. حط مفتاح واحد في `.env` محليًا، أو في
-  **Vercel ← Project ← Settings ← Environment Variables** باسم
-  `GEMINI_API_KEY` وبعدين Redeploy:
+  سلسلة مزودين (أي مفتاح موجود بيشتغل، وبيتنقل للي بعده عند
+  429/503/404/مهلة، بحد أقصى 7 محاولات في ~20 ثانية): Gemini
+  (`gemini-3.8-flash` ثم `gemini-3.7-flash` ثم `gemini-3.8-flash-lite`،
+  وقابل للتغيير بـ`AI_MODEL`) ← Groq ← OpenRouter ← SambaNova ←
+  Cerebras ← Mistral ← OpenAI. حط المفاتيح في `.env` محليًا أو في
+  **Vercel ← Project ← Settings ← Environment Variables** وبعدين Redeploy.
+  مجاني من غير كارت (اتحقق ديسمبر 2026):
   - `GEMINI_API_KEY` من https://aistudio.google.com/apikey
-  - أو `GROQ_API_KEY` من https://console.groq.com
-  - أو `OPENROUTER_API_KEY` من https://openrouter.ai/keys
+  - `GROQ_API_KEY` من https://console.groq.com/keys (100 طلب/يوم/موديل)
+  - `OPENROUTER_API_KEY` من https://openrouter.ai/keys (موديلات `:free`، 50 طلب/يوم)
+  - `SAMBANOVA_API_KEY` من https://cloud.sambanova.ai (20 طلب/يوم/موديل، من غير ربط كارت)
+  - Cerebras بقى بيطلب وسيلة دفع للتجربة وMistral لغى الـAPI المجاني،
+    فدول اختياريين لو عندك مفتاح.
+  - مفيش endpoint من غير مفتاح: Pollinations اتجرّب ورجع 402 (حد يومي
+    مشترك على الـIP خلصان) وحدوده 1 طلب/45 ثانية من غير ضمان، فمش
+    مناسب لشات مرضى.
 
 ## واتساب / WhatsApp Cloud API
 
