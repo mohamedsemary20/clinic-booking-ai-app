@@ -1,0 +1,27 @@
+name: Extract update
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unzip and commit fixed source
+        run: |
+          unzip -o clinic-booking-ai-app.zip -d _extract
+          src=_extract/clinic-booking-ai-app
+          [ -f "$src/package.json" ] || src=_extract
+          rm -rf "$src/.git" "$src/node_modules" "$src/.next"
+          rm -f "$src/.env" "$src/.env.local" "$src/.env.production"
+          rsync -a --delete --exclude='.git/' --exclude='clinic-booking-ai-app.zip' --exclude='_extract/' --exclude='.github/' "$src/" ./
+          rm -rf _extract clinic-booking-ai-app.zip .github/workflows/extract.yml
+          rm -f .env .env.local .env.production
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add -A
+          [ -f prisma/dev.db ] && git add -f prisma/dev.db || true
+          git status --short
+          git commit -m "Deploy fixed chatbot code"
+          git push
