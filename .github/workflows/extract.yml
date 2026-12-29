@@ -1,0 +1,22 @@
+name: Extract source
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unzip and commit source
+        run: |
+          unzip -o clinic-booking-ai-app.zip -d _extract
+          ls -la _extract
+          if [ -f _extract/package.json ]; then cp -a _extract/. .; elif [ -f _extract/clinic-booking-ai-app/package.json ]; then cp -a _extract/clinic-booking-ai-app/. .; else d=$(find _extract -maxdepth 2 -name package.json | head -1); echo "found $d"; cp -a "$(dirname "$d")/." .; fi
+          rm -rf _extract clinic-booking-ai-app.zip
+          rm -f .github/workflows/extract.yml
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "Add clinic booking AI app source"
+          git push
