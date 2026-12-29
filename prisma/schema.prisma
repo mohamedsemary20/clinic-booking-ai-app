@@ -1,0 +1,85 @@
+// SQLite for instant local run. For production Postgres (Neon/Supabase):
+// change provider to "postgresql" and set DATABASE_URL to the Postgres URL.
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model AdminUser {
+  id           Int    @id @default(autoincrement())
+  email        String @unique
+  passwordHash String // scrypt: salt:hash (hex)
+  name         String
+  role         String @default("admin") // admin | staff
+}
+
+model Service {
+  id          Int       @id @default(autoincrement())
+  name        String
+  description String
+  priceEgp    Int
+  durationMin Int       @default(30)
+  active      Boolean   @default(true)
+  bookings    Booking[]
+}
+
+model Doctor {
+  id        Int       @id @default(autoincrement())
+  name      String
+  title     String
+  bio       String
+  specialty String
+  active    Boolean   @default(true)
+  bookings  Booking[]
+}
+
+model WorkingHour {
+  id        Int     @id @default(autoincrement())
+  dayOfWeek Int     @unique // 0=Sunday .. 6=Saturday
+  openTime  String  // "10:00"
+  closeTime String  // "22:00"
+  closed    Boolean @default(false)
+}
+
+model Booking {
+  id          Int      @id @default(autoincrement())
+  serviceId   Int
+  doctorId    Int
+  service     Service  @relation(fields: [serviceId], references: [id])
+  doctor      Doctor   @relation(fields: [doctorId], references: [id])
+  patientName String
+  phone       String
+  date        String   // YYYY-MM-DD (clinic local date)
+  time        String   // HH:MM slot start
+  status      String   @default("pending") // pending | confirmed | cancelled | completed
+  source      String   @default("web") // web | ai-chat | whatsapp
+  notes       String?
+  createdAt   DateTime @default(now())
+
+  // Double-booking prevention at the database level: one active booking
+  // per doctor per slot. Cancelled bookings are moved to a unique
+  // tombstone time by the API so the slot frees up (see admin bookings).
+  @@unique([doctorId, date, time])
+}
+
+model KnowledgeEntry {
+  id        Int      @id @default(autoincrement())
+  title     String
+  content   String
+  category  String   @default("faq") // faq | policy | info
+  active    Boolean  @default(true)
+  updatedAt DateTime @updatedAt
+}
+
+model ChatMessage {
+  id        Int      @id @default(autoincrement())
+  sessionId String
+  role      String   // user | assistant
+  content   String
+  channel   String   @default("web") // web | whatsapp
+  createdAt DateTime @default(now())
+}
