@@ -16,7 +16,7 @@ jobs:
           mkdir -p /tmp/unzipped
           unzip -o clinic-booking-ai-app.zip -d /tmp/unzipped
           SRC=/tmp/unzipped
-          if [ "$(ls -A "$SRC" | wc -l)" = "1" ] && [ -d "$SRC"/* ]; then SRC="$SRC"/*; fi
+          if [ "$(ls -A "$SRC" | wc -l)" = "1" ]; then SRC=$(ls -d "$SRC"/*); fi
           echo "Source: $SRC"
           ls -la "$SRC"
           rsync -a --delete --exclude .git --exclude .github --exclude clinic-booking-ai-app.zip "$SRC"/ ./
